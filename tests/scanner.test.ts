@@ -6,9 +6,11 @@ import { configuredDatabase, orderInput } from "./helpers";
 
 class FakeProvider implements AccountLogProvider {
   calls = 0;
+  inputs: Array<{ startTime: string; endTime: string; pageNo: number; pageSize: number }> = [];
   constructor(public details: Array<Record<string, unknown>> = [], private delay = 0) {}
-  async query(input: { pageNo: number; pageSize: number }): Promise<AccountLogPage> {
+  async query(input: { startTime: string; endTime: string; pageNo: number; pageSize: number }): Promise<AccountLogPage> {
     this.calls += 1;
+    this.inputs.push(input);
     if (this.delay) await new Promise((resolve) => setTimeout(resolve, this.delay));
     return { pageNo: input.pageNo, pageSize: input.pageSize, totalSize: this.details.length, traceId: "trace-test", details: this.details };
   }
@@ -31,8 +33,8 @@ describe("shared payment scanner", () => {
     const first = createOrder(database, orderInput(1)).order;
     const second = createOrder(database, orderInput(2)).order;
     const provider = new FakeProvider([
-      { account_log_id: "A1", trans_dt: new Date().toISOString(), direction: "收入", trans_amount: "1.01", alipay_order_no: "ALI1" },
-      { account_log_id: "A2", trans_dt: new Date().toISOString(), direction: "收入", trans_amount: "1.02", alipay_order_no: "ALI2" },
+      { account_log_id: "A1", trans_dt: new Date().toISOString(), direction: "收入", trans_amount: "1.00", alipay_order_no: "ALI1" },
+      { account_log_id: "A2", trans_dt: new Date().toISOString(), direction: "收入", trans_amount: "1.01", alipay_order_no: "ALI2" },
     ]);
     const scanner = new PaymentScanner(database, provider);
     const result = await scanner.scanNow();
@@ -51,6 +53,43 @@ describe("shared payment scanner", () => {
     const scanner = new PaymentScanner(database, provider);
     await Promise.all([scanner.scanNow("one"), scanner.scanNow("two"), scanner.scanNow("three")]);
     expect(provider.calls).toBe(1);
+  });
+
+  it("splits a long account-log range into small queries", async () => {
+    ({ database } = configuredDatabase());
+    const order = createOrder(database, orderInput(1)).order;
+    database.query("UPDATE orders SET created_at = ?, monitor_until = ? WHERE id = ?").run(
+      new Date(Date.now() - 8 * 60_000).toISOString(), new Date(Date.now() + 60_000).toISOString(), order.id,
+    );
+    const provider = new FakeProvider();
+    await new PaymentScanner(database, provider).scanNow();
+
+    expect(provider.calls).toBeGreaterThan(1);
+    expect(provider.inputs.every((input) => input.pageSize === 1_000)).toBe(true);
+    for (const input of provider.inputs) {
+      const start = Date.parse(`${input.startTime.replace(" ", "T")}+08:00`);
+      const end = Date.parse(`${input.endTime.replace(" ", "T")}+08:00`);
+      expect(end - start).toBeLessThanOrEqual(3 * 60_000);
+    }
+  });
+
+  it("retries a transient account-log query failure", async () => {
+    ({ database } = configuredDatabase());
+    createOrder(database, orderInput(1));
+    const provider = new FakeProvider();
+    const originalQuery = provider.query.bind(provider);
+    provider.query = async (input) => {
+      if (provider.calls < 2) {
+        provider.calls += 1;
+        provider.inputs.push(input);
+        throw new Error("incorrect header check");
+      }
+      return originalQuery(input);
+    };
+
+    const result = await new PaymentScanner(database, provider).scanNow();
+    expect(result.status).toBe("success");
+    expect(provider.calls).toBe(3);
   });
 
   it("applies polling interval changes without restarting the scanner", async () => {

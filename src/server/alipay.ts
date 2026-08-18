@@ -18,6 +18,10 @@ export interface AccountLogProvider {
   query(input: { startTime: string; endTime: string; pageNo: number; pageSize: number }): Promise<AccountLogPage>;
 }
 
+const ACCOUNT_LOG_WINDOW_MS = 3 * 60_000;
+const ACCOUNT_LOG_PAGE_SIZE = 1_000;
+const ACCOUNT_LOG_RETRY_DELAYS_MS = [0, 250, 750] as const;
+
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? value as Record<string, unknown> : {};
 }
@@ -173,6 +177,19 @@ export class PaymentScanner {
     return this.inFlight;
   }
 
+  private async queryAccountLog(input: { startTime: string; endTime: string; pageNo: number; pageSize: number }) {
+    let lastError: unknown;
+    for (const delayMs of ACCOUNT_LOG_RETRY_DELAYS_MS) {
+      if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+      try {
+        return await this.provider.query(input);
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError;
+  }
+
   private async performScan(reason: string): Promise<ScanResult> {
     let candidates = getActiveOrders(this.database);
     const startedAt = new Date().toISOString();
@@ -191,34 +208,44 @@ export class PaymentScanner {
     let matched = 0;
     let traceId = "";
     try {
-      const earliest = Math.min(...candidates.map((order) => Date.parse(order.created_at))) - 60_000;
-      const startTime = formatShanghai(new Date(earliest));
-      const endTime = formatShanghai(new Date());
-      const pageSize = 2_000;
-      let pageNo = 1;
-      let totalSize = Number.POSITIVE_INFINITY;
+      const scanStart = Math.min(...candidates.map((order) => Date.parse(order.created_at))) - 60_000;
+      const scanEnd = Date.now();
 
-      while ((pageNo - 1) * pageSize < totalSize) {
-        const page = await this.provider.query({ startTime, endTime, pageNo, pageSize });
-        pages += 1;
-        totalSize = page.totalSize || page.details.length;
-        traceId ||= page.traceId;
-        records += page.details.length;
+      scanWindows:
+      for (let windowStart = scanStart; windowStart < scanEnd; windowStart += ACCOUNT_LOG_WINDOW_MS) {
+        const windowEnd = Math.min(windowStart + ACCOUNT_LOG_WINDOW_MS, scanEnd);
+        const startTime = formatShanghai(new Date(windowStart));
+        const endTime = formatShanghai(new Date(windowEnd));
+        let pageNo = 1;
+        let totalSize = Number.POSITIVE_INFINITY;
 
-        const events = page.details
-          .map(normalizeEvent)
-          .filter((event): event is AccountLogEvent => Boolean(event))
-          .sort((a, b) => Date.parse(a.occurredAt) - Date.parse(b.occurredAt));
-        for (const event of events) {
-          const result = recordAndMatchPayment(this.database, event, candidates);
-          if (result.matched) {
-            matched += 1;
-            candidates = getActiveOrders(this.database);
-            if (candidates.length === 0) break;
+        while ((pageNo - 1) * ACCOUNT_LOG_PAGE_SIZE < totalSize) {
+          const page = await this.queryAccountLog({
+            startTime,
+            endTime,
+            pageNo,
+            pageSize: ACCOUNT_LOG_PAGE_SIZE,
+          });
+          pages += 1;
+          totalSize = page.totalSize || page.details.length;
+          traceId ||= page.traceId;
+          records += page.details.length;
+
+          const events = page.details
+            .map(normalizeEvent)
+            .filter((event): event is AccountLogEvent => Boolean(event))
+            .sort((a, b) => Date.parse(a.occurredAt) - Date.parse(b.occurredAt));
+          for (const event of events) {
+            const result = recordAndMatchPayment(this.database, event, candidates);
+            if (result.matched) {
+              matched += 1;
+              candidates = getActiveOrders(this.database);
+              if (candidates.length === 0) break scanWindows;
+            }
           }
+          if (page.details.length < ACCOUNT_LOG_PAGE_SIZE) break;
+          pageNo += 1;
         }
-        if (candidates.length === 0 || page.details.length < pageSize) break;
-        pageNo += 1;
       }
 
       const finishedAt = new Date().toISOString();
