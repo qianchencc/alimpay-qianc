@@ -33,6 +33,37 @@ describe("order allocation and idempotency", () => {
 });
 
 describe("payment state machine", () => {
+  it("does not assign an earlier receipt to a new reservation or guess between overlapping amounts", () => {
+    ({ database } = configuredDatabase());
+    const first = createOrder(database, orderInput(1)).order;
+    const event = {
+      accountLogId: "EARLY", occurredAt: new Date(Date.parse(first.created_at) - 2_000).toISOString(),
+      direction: "收入", amountCents: 100, alipayOrderNo: "", transMemo: "", otherAccount: "", raw: {},
+    };
+    expect(recordAndMatchPayment(database, event, [first]).matched).toBe(false);
+    const second = createOrder(database, orderInput(2)).order;
+    const third = createOrder(database, { ...orderInput(3), money: "1.01" }).order;
+    const now = new Date().toISOString();
+    const result = recordAndMatchPayment(database, { ...event, accountLogId: "CONFLICT", occurredAt: now, amountCents: 101 }, [second, third]);
+    expect(result.matched).toBe(false);
+    expect(getOrderById(database, second.id)?.status).toBe("pending");
+    expect(getOrderById(database, third.id)?.status).toBe("pending");
+  });
+
+  it("keeps a later-settled order as a conflict when scanning an earlier payment", () => {
+    ({ database } = configuredDatabase());
+    const first = createOrder(database, orderInput(1)).order;
+    const second = createOrder(database, orderInput(2)).order;
+    const event = {
+      accountLogId: "LATER", occurredAt: new Date(Date.parse(second.created_at) + 1000).toISOString(),
+      direction: "收入", amountCents: 101, alipayOrderNo: "", transMemo: "", otherAccount: "", raw: {},
+    };
+    expect(recordAndMatchPayment(database, event, [first, second]).matched).toBe(true);
+    const earlier = { ...event, accountLogId: "UNADJUSTED", amountCents: 100, occurredAt: second.created_at };
+    expect(recordAndMatchPayment(database, earlier, getActiveOrders(database)).matched).toBe(false);
+    expect(getOrderById(database, first.id)?.status).toBe("pending");
+  });
+
   it("marks payments in minutes 5-10 as late_paid and deduplicates account logs", () => {
     ({ database } = configuredDatabase());
     const order = createOrder(database, orderInput(1)).order;

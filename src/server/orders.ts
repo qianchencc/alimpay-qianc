@@ -236,13 +236,31 @@ export function recordAndMatchPayment(database: AppDatabase, event: AccountLogEv
 
     let matchedOrder: OrderRecord | undefined;
     if (event.direction === "收入") {
-      matchedOrder = candidates.find((order) => {
-        const occurred = Date.parse(event.occurredAt);
-        const withinWindow = occurred >= Date.parse(order.created_at) - 60_000 && occurred <= Date.parse(order.monitor_until);
-        if (!withinWindow || order.payable_amount_cents !== event.amountCents) return false;
-        if (order.collection_mode === "transfer") return event.transMemo.trim() === order.out_trade_no;
-        return true;
-      });
+      const occurred = Date.parse(event.occurredAt);
+      for (const order of candidates) {
+        // Alipay timestamps have second precision. Scan overlap is not a matching grace period.
+        const start = Math.floor(Date.parse(order.created_at) / 1000) * 1000;
+        if (!(occurred >= start && occurred < Date.parse(order.monitor_until)) || receivedAt >= order.monitor_until) continue;
+        if (order.collection_mode === "transfer" && event.transMemo.trim() !== order.out_trade_no) continue;
+        if (order.payable_amount_cents !== event.amountCents) continue;
+        if (matchedOrder) {
+          matchedOrder = undefined;
+          break;
+        }
+        matchedOrder = order;
+      }
+      // Pages can arrive out of order. Check reservations as of the receipt, not just
+      // today's active list: another buyer may have paid without their extra cent.
+      if (matchedOrder?.collection_mode === "business_qr") {
+        const secondEnd = new Date(Math.floor(occurred / 1000) * 1000 + 999).toISOString();
+        const conflict = database.query(`
+          SELECT 1 FROM orders WHERE id <> ? AND collection_mode = 'business_qr'
+            AND (requested_amount_cents = ? OR payable_amount_cents = ?)
+            AND created_at <= ? AND monitor_until > ? AND (paid_at IS NULL OR paid_at >= ?)
+          LIMIT 1
+        `).get(matchedOrder.id, event.amountCents, event.amountCents, secondEnd, event.occurredAt, event.occurredAt);
+        if (conflict) matchedOrder = undefined;
+      }
     }
 
     database.query(`
@@ -319,19 +337,25 @@ export function serializeOrder(order: OrderRecord) {
   };
 }
 
-export function buildReturnParameters(order: OrderRecord) {
+export function buildNotifyParameters(order: OrderRecord) {
   return {
     pid: order.pid,
     trade_no: order.trade_no,
     out_trade_no: order.out_trade_no,
-    api_trade_no: order.alipay_order_no ?? "",
     type: "alipay",
     trade_status: "TRADE_SUCCESS",
-    addtime: formatApiDate(order.created_at),
-    endtime: formatApiDate(order.paid_at),
     name: order.name,
     money: centsToMoney(order.requested_amount_cents),
     param: order.param,
+  };
+}
+
+export function buildReturnParameters(order: OrderRecord) {
+  return {
+    ...buildNotifyParameters(order),
+    api_trade_no: order.alipay_order_no ?? "",
+    addtime: formatApiDate(order.created_at),
+    endtime: formatApiDate(order.paid_at),
     buyer: order.buyer,
   };
 }

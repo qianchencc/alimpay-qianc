@@ -10,6 +10,7 @@ services:
       HOST: 0.0.0.0
       PORT: 3000
       DATA_DIR: /data
+      PAYMENT_LEDGER_URL: ${PAYMENT_LEDGER_URL:?请设置只读订单账本地址}
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?请设置 PUBLIC_BASE_URL}
       APP_MASTER_KEY: ${APP_MASTER_KEY:-}
       TRUST_PROXY: "true"

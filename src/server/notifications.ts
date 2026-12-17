@@ -3,7 +3,8 @@ import { getSecret } from "./config";
 import { getSetting, type AppDatabase } from "./db";
 import { getRuntimeEnv } from "./env";
 import { AppError } from "./errors";
-import { buildReturnParameters, getOrderById } from "./orders";
+import type { Ledger } from "./ledger";
+import { buildNotifyParameters, buildReturnParameters, getOrderById } from "./orders";
 import { assertPublicDestination, md5Sign, rsaSign, validateCallbackUrl } from "./security";
 
 interface NotificationJob {
@@ -41,8 +42,8 @@ function toSearchParams(parameters: Record<string, unknown>) {
   return search;
 }
 
-export function buildSignedCallbackUrl(database: AppDatabase, order: OrderRecord, baseUrl: string) {
-  const signed = signPlatformParameters(database, order.api_version, buildReturnParameters(order));
+function signedUrl(database: AppDatabase, version: ApiVersion, baseUrl: string, payload: Record<string, unknown>) {
+  const signed = signPlatformParameters(database, version, payload);
   const url = new URL(baseUrl);
   const search = toSearchParams(signed);
   for (const [key, value] of search) url.searchParams.set(key, value);
@@ -51,7 +52,7 @@ export function buildSignedCallbackUrl(database: AppDatabase, order: OrderRecord
 
 export function buildSignedReturnUrl(database: AppDatabase, order: OrderRecord) {
   if (!order.return_url || (order.status !== "paid" && order.status !== "late_paid")) return null;
-  return buildSignedCallbackUrl(database, order, order.return_url);
+  return signedUrl(database, order.api_version, order.return_url, buildReturnParameters(order));
 }
 
 export function queueManualNotification(database: AppDatabase, orderId: string) {
@@ -76,6 +77,7 @@ export class NotificationWorker {
   constructor(
     private readonly database: AppDatabase,
     private readonly fetcher: typeof fetch = fetch,
+    private readonly ledger?: Ledger,
   ) {
     const now = new Date().toISOString();
     this.database.query(`
@@ -134,6 +136,28 @@ export class NotificationWorker {
 
   private async deliver(job: NotificationJob) {
     const order = getOrderById(this.database, job.order_id);
+    let target: URL | undefined;
+    let destinationError: unknown;
+    try {
+      if (!order) throw new Error("关联订单不存在");
+      target = validateCallbackUrl(order.notify_url, getRuntimeEnv().allowPrivateCallbacks);
+      await assertPublicDestination(target, getRuntimeEnv().allowPrivateCallbacks);
+    } catch (error) {
+      target = undefined;
+      destinationError = error;
+    }
+
+    // Read after DNS: a query can finish crediting the wallet while resolution is in flight.
+    if (order && this.ledger && order.api_version === "v1") {
+      const state = await this.ledger(order);
+      if (state === "credited" || state === "hold" || state === "unavailable") {
+        const status = state === "credited" ? "succeeded" : state === "hold" ? "failed" : "pending";
+        const now = Date.now();
+        this.database.query(`UPDATE notification_jobs SET status = ?, last_error = ?, next_attempt_at = ?, updated_at = ? WHERE id = ?`)
+          .run(status, `ledger:${state}`, new Date(now + 60_000).toISOString(), new Date(now).toISOString(), job.id);
+        return;
+      }
+    }
     const attemptNumber = job.attempts + 1;
     const requestedAt = new Date().toISOString();
     const attempt = this.database.query(`
@@ -145,11 +169,10 @@ export class NotificationWorker {
     let errorMessage = "";
     let acknowledged = false;
     try {
-      if (!order) throw new Error("关联订单不存在");
-      const target = validateCallbackUrl(order.notify_url, getRuntimeEnv().allowPrivateCallbacks);
-      await assertPublicDestination(target, getRuntimeEnv().allowPrivateCallbacks);
-      const signedUrl = buildSignedCallbackUrl(this.database, order, target.toString());
-      const response = await this.fetcher(signedUrl, {
+      if (!order || !target) throw destinationError;
+      if (order.api_version === "v1") target.search = "";
+      const payload = order.api_version === "v1" ? buildNotifyParameters(order) : buildReturnParameters(order);
+      const response = await this.fetcher(signedUrl(this.database, order.api_version, target.toString(), payload), {
         method: "GET",
         redirect: "manual",
         headers: {
@@ -178,7 +201,8 @@ export class NotificationWorker {
       return;
     }
 
-    const exhausted = attemptNumber >= job.max_attempts;
+    const rejected = responseStatus === 400 && responseBody.trim() === "verify failed";
+    const exhausted = rejected || attemptNumber >= job.max_attempts;
     const nextAttempt = new Date(Date.now() + 60_000).toISOString();
     this.database.query(`
       UPDATE notification_jobs SET status = ?, attempts = ?, next_attempt_at = ?, last_http_status = ?, last_error = ?, updated_at = ? WHERE id = ?
@@ -192,6 +216,7 @@ export function notificationHistory(database: AppDatabase, orderId: string) {
   `).all(orderId) as Array<Record<string, unknown>>;
   return jobs.map((job) => ({
     ...job,
+    status: job.last_error === "ledger:credited" ? "skipped" : job.status,
     attempts_detail: database.query(`
       SELECT * FROM notification_attempts WHERE job_id = ? ORDER BY attempt_number ASC
     `).all(String(job.id)),

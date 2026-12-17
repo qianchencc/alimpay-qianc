@@ -5,7 +5,8 @@ import { setSetting, type AppDatabase } from "../src/server/db";
 import { createApp } from "../src/server/index";
 import { NotificationWorker } from "../src/server/notifications";
 import { md5Sign, rsaSign, rsaVerify } from "../src/server/security";
-import { configuredDatabase } from "./helpers";
+import { createOrder, recordAndMatchPayment } from "../src/server/orders";
+import { configuredDatabase, orderInput } from "./helpers";
 
 class EmptyProvider implements AccountLogProvider {
   async query(input: { pageNo: number; pageSize: number }): Promise<AccountLogPage> {
@@ -21,6 +22,49 @@ function form(parameters: Record<string, string>) {
 }
 
 describe("EasyPay V1 contract", () => {
+  it("withholds paid status from active queries when manual credit or a refund is possible", async () => {
+    ({ database } = configuredDatabase());
+    const { order } = createOrder(database, orderInput());
+    recordAndMatchPayment(database, {
+      accountLogId: "receipt", occurredAt: new Date().toISOString(), direction: "收入", amountCents: 100,
+      alipayOrderNo: "trade", transMemo: "", otherAccount: "", raw: {},
+    }, [order]);
+    let state: "hold" | "cancelled" | "unavailable" = "hold";
+    const { app } = createApp({ database, ledger: async () => state });
+    const query = async () => {
+      const params = form({ act: "order", pid: order.pid, key: "1234567890abcdef1234567890abcdef", out_trade_no: order.out_trade_no });
+      const result = await app.request(`/api.php?${params}`, { method: "POST", body: new URLSearchParams(params) });
+      return result.json() as Promise<{ code: number; status?: number }>;
+    };
+    expect((await query()).code).toBe(-1);
+    state = "unavailable";
+    expect((await query()).code).toBe(-1);
+    state = "cancelled";
+    expect(await query()).toMatchObject({ code: 1, status: 1, money: "1.00", trade_no: order.trade_no });
+  });
+
+  it("does not open a checkout for an old signed link or when the ledger is unavailable", async () => {
+    ({ database } = configuredDatabase());
+    const scanner = new PaymentScanner(database, new EmptyProvider());
+    const { app } = createApp({ database, scanner, ledger: async ({ out_trade_no }) =>
+      out_trade_no === "OLD" ? "hold" : out_trade_no === "OPEN" ? "pending" : "unavailable" });
+    for (const number of ["OLD", "OFFLINE", "OPEN"]) {
+      const unsigned = {
+        pid: "1000000001", out_trade_no: number, name: "test", money: "1.00", sign_type: "MD5",
+        notify_url: "https://merchant.example/notify", return_url: "https://merchant.example/return",
+      };
+      const signed = { ...unsigned, sign: md5Sign(unsigned, "1234567890abcdef1234567890abcdef") };
+      const response = await app.request(`/submit.php?${form(signed)}`);
+      if (number === "OPEN") {
+        expect(response.status).toBe(302);
+        const checkout = await app.request(response.headers.get("Location")!.replace("/checkout/", "/public-api/checkout/"));
+        expect(await checkout.json()).toMatchObject({ payable_money: "1.00" });
+      } else {
+        expect(await response.json()).toMatchObject({ code: -1 });
+      }
+    }
+  });
+
   it("creates idempotent orders and requires the key for queries", async () => {
     const configured = configuredDatabase("transfer");
     database = configured.database;

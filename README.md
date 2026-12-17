@@ -15,7 +15,7 @@
 - 手机浏览器打开有效的转账模式收银台时自动唤起支付宝，页面按钮保留为浏览器拦截时的手动兜底
 - 易支付 V1 MD5：下单、页面支付、商户信息、单笔与批量订单查询、同步返回、异步通知
 - 易支付 V2 RSA：下单、页面支付、订单查询、商户信息、订单列表、同步返回、异步通知
-- 支付通知首次立即发送，失败后每 60 秒一次，自动任务最多 10 次
+- V1 余额充值先核对站点只读账本，再通知商户；临时失败每 60 秒重试，最多发送 10 次
 - 独立密钥中心：支付宝应用、V1、V2 平台、V2 商户四个信任方向不复用密钥
 - 订单、支付流水、扫描运行、通知尝试和后台操作审计
 - Docker/Compose、健康检查、桌面与移动端界面
@@ -26,12 +26,12 @@
 
 每个收银台有效 5 分钟，但订单会继续被有限监控至创建后第 10 分钟：
 
-1. 没有待确认订单时，不请求支付宝。
+1. 没有待确认订单及待补扫区间时，不请求支付宝。
 2. 存在待确认订单时，全实例最多每 5 秒发起一轮合并账务查询，而不是每个订单单独查询。
-3. 经营码按收入方向、唯一实付金额和发生时间匹配。
+3. 经营码按收入方向、唯一应付金额和发生时间匹配。若实收同时是另一订单未加尾差的金额，留给人工核对。
 4. 转账模式额外要求 `trans_memo` 等于商户订单号。
 5. 第 5–10 分钟到账记为 `late_paid`，对易支付接口仍映射为 `status=1` 并正常通知。
-6. 第 10 分钟后停止自动匹配，过期订单与审计数据保留。
+6. 第 10 分钟后停止自动匹配。账单查询优先处理最新时间段，失败区间保留 24 小时用于补扫。超出监控期补到的收款只留流水，不重新开单。
 
 ## 本地运行
 
@@ -40,7 +40,7 @@
 ```bash
 bun install --frozen-lockfile
 cp .env.example .env
-bun run dev
+NODE_ENV=development PUBLIC_BASE_URL=http://localhost:5173 bun run dev
 ```
 
 - 前端开发地址：`http://localhost:5173`
@@ -62,13 +62,13 @@ openssl rand -base64 32
 下面以 Linux、代码目录 `/opt/AliMPay`、监听 `127.0.0.1:3000` 为例。先安装 Bun 1.3 或更高版本，然后执行：
 
 ```bash
-git clone https://github.com/MiaM1ku/AliMPay.git /opt/AliMPay
+gh repo clone qianchencc/alimpay-qianc /opt/AliMPay
 cd /opt/AliMPay
 bun install --frozen-lockfile
 cp .env.example .env
 ```
 
-编辑 `.env`，至少把 `PUBLIC_BASE_URL` 改成实际 HTTPS 域名；`APP_MASTER_KEY` 保持空白即可自动生成。然后构建并试运行：
+编辑 `.env`，填写 `PUBLIC_BASE_URL` 和 `PAYMENT_LEDGER_URL`。后者是站点只读 PostgreSQL 连接串，仅需查询 `public.alimpay_ledger`。按站点维护手册先安装带切换时间的视图；不可使用站点写账号。`APP_MASTER_KEY` 保持空白即可自动生成。然后构建并试运行：
 
 ```bash
 bun run build
@@ -113,6 +113,8 @@ sudo journalctl -u alimpay -n 100 --no-pager
 
 ```dotenv
 PUBLIC_BASE_URL=https://pay.example.com
+# 从密钥管理器填入只读连接串，确保容器能通过私网访问账本
+PAYMENT_LEDGER_URL=
 # APP_MASTER_KEY 可留空，由程序首次启动自动生成
 ```
 
@@ -199,7 +201,8 @@ V2 使用 SHA256WithRSA（PKCS#1 v1.5），请求由商户私钥签名，响应�
 
 - `notify_url` 与 `return_url` 只接受 HTTP/HTTPS，禁止 URL 内嵌用户名或密码。
 - 默认拒绝本机、私网、链路本地和保留地址；通知前会重新解析 DNS，并禁止跳转。
-- 仅当响应为 2xx 且正文去除首尾空白后严格等于 `success` 才确认成功。
+- 通知响应须为 2xx 且正文去除首尾空白后严格等于 `success`。V1 的异步通知只签发易支付允许的字段，浏览器返回参数不变。收到 `400 verify failed` 停止重复发送。
+- 站点钱包已入账时直接结束通知任务；可能存在人工加款、退款或证据冲突时，停止发送并拒绝用单笔查单触发入账。账本不可用时暂停发送，恢复后先复查再决定是否发送。
 - 自动通知最多 10 次：第 1 次立即发送，之后固定每 60 秒一次。
 - 后台“补发通知”创建一个独立的一次性任务，不会重置原任务的尝试次数。
 - 如确实要向私网测试服务器回调，可设置 `ALLOW_PRIVATE_CALLBACKS=true`；不要在普通生产部署启用。

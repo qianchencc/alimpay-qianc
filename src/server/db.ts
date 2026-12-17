@@ -107,6 +107,14 @@ CREATE TABLE IF NOT EXISTS scan_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_scan_runs_started ON scan_runs(started_at DESC);
 
+CREATE TABLE IF NOT EXISTS scan_gaps (
+  start_ms INTEGER PRIMARY KEY,
+  end_ms INTEGER NOT NULL,
+  next_attempt_ms INTEGER NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_scan_gaps_due ON scan_gaps(next_attempt_ms);
+
 CREATE TABLE IF NOT EXISTS notification_jobs (
   id TEXT PRIMARY KEY,
   order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,

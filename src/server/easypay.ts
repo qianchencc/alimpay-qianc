@@ -1,6 +1,7 @@
 import { Hono, type Context } from "hono";
 import type { OrderRecord, TransferLinkLayer } from "../shared/contracts";
 import type { PaymentScanner } from "./alipay";
+import type { Ledger } from "./ledger";
 import { getSecret } from "./config";
 import { getSetting, type AppDatabase } from "./db";
 import { AppError, assert } from "./errors";
@@ -12,7 +13,7 @@ import {
   serializeOrder,
 } from "./orders";
 import { signPlatformParameters } from "./notifications";
-import { centsToMoney, rsaVerify, secureEqual, verifyMd5 } from "./security";
+import { centsToMoney, parseMoneyToCents, rsaVerify, secureEqual, verifyMd5 } from "./security";
 
 type Parameters = Record<string, string>;
 
@@ -103,8 +104,15 @@ function requireOrderFields(parameters: Parameters, allowMissingReturn: boolean)
   assert(parameters.money, 400, "MISSING_MONEY", "money 不能为空");
 }
 
-function createFromParameters(database: AppDatabase, parameters: Parameters, apiVersion: "v1" | "v2", allowMissingReturn: boolean) {
+async function createFromParameters(database: AppDatabase, parameters: Parameters, apiVersion: "v1" | "v2", allowMissingReturn: boolean, ledger?: Ledger) {
   requireOrderFields(parameters, allowMissingReturn);
+  if (ledger) {
+    const state = await ledger({
+      out_trade_no: parameters.out_trade_no!,
+      requested_amount_cents: parseMoneyToCents(parameters.money!),
+    });
+    assert(state === "pending", 409, "ORDER_NOT_OPEN", "暂时无法确认待支付订单，请返回站点核对");
+  }
   return createOrder(database, {
     pid: parameters.pid!,
     apiVersion,
@@ -148,14 +156,14 @@ function merchantStats(database: AppDatabase) {
   return { total, today, yesterday };
 }
 
-export function createEasyPayRoutes(database: AppDatabase, scanner: PaymentScanner) {
+export function createEasyPayRoutes(database: AppDatabase, scanner: PaymentScanner, ledger?: Ledger) {
   const app = new Hono();
 
   app.on(["GET", "POST"], "/submit.php", async (c) => {
     try {
       const parameters = await requestParameters(c);
       verifyV1(database, parameters);
-      const { order } = createFromParameters(database, parameters, "v1", false);
+      const { order } = await createFromParameters(database, parameters, "v1", false, ledger);
       return c.redirect(checkoutUrl(database, order), 302);
     } catch (error) {
       return v1Failure(c, error);
@@ -167,7 +175,7 @@ export function createEasyPayRoutes(database: AppDatabase, scanner: PaymentScann
       const parameters = await requestParameters(c);
       verifyV1(database, parameters);
       assert(parameters.clientip, 400, "MISSING_CLIENT_IP", "clientip 不能为空");
-      const { order } = createFromParameters(database, parameters, "v1", true);
+      const { order } = await createFromParameters(database, parameters, "v1", true, ledger);
       const result: Record<string, unknown> = { code: 1, msg: "success", trade_no: order.trade_no };
       if (order.collection_mode === "business_qr") result.payurl = checkoutUrl(database, order);
       else {
@@ -209,6 +217,10 @@ export function createEasyPayRoutes(database: AppDatabase, scanner: PaymentScann
         assert(parameters.trade_no || parameters.out_trade_no, 400, "MISSING_ORDER_SELECTOR", "trade_no 与 out_trade_no 至少填写一个");
         const order = await refreshedOrder(database, scanner, parameters);
         assert(order, 404, "ORDER_NOT_FOUND", "订单不存在");
+        if (ledger && (order.status === "paid" || order.status === "late_paid")) {
+          const state = await ledger(order);
+          assert(state !== "hold" && state !== "unavailable", 409, "PAYMENT_REVIEW", "收款待核对");
+        }
         return c.json({ code: 1, msg: "查询订单号成功！", ...serializeOrder(order) });
       }
       if (act === "orders") {
@@ -227,7 +239,7 @@ export function createEasyPayRoutes(database: AppDatabase, scanner: PaymentScann
     try {
       const parameters = await requestParameters(c);
       verifyV2(database, parameters);
-      const { order } = createFromParameters(database, parameters, "v2", true);
+      const { order } = await createFromParameters(database, parameters, "v2", true);
       return c.redirect(checkoutUrl(database, order), 302);
     } catch (error) {
       return v2Failure(c, database, error);
@@ -240,7 +252,7 @@ export function createEasyPayRoutes(database: AppDatabase, scanner: PaymentScann
       verifyV2(database, parameters);
       assert(["web", "jump"].includes(parameters.method ?? ""), 400, "UNSUPPORTED_METHOD", "仅支持 method=web 或 jump");
       assert(parameters.clientip, 400, "MISSING_CLIENT_IP", "clientip 不能为空");
-      const { order } = createFromParameters(database, parameters, "v2", true);
+      const { order } = await createFromParameters(database, parameters, "v2", true);
       let payType = "jump";
       let payInfo = checkoutUrl(database, order);
       if (order.collection_mode === "transfer") {

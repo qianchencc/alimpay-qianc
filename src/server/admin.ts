@@ -236,6 +236,7 @@ export function createAdminRoutes(database: AppDatabase, scanner: PaymentScanner
 
   app.post("/scans/run", async (c) => {
     const result = await scanner.scanNow("admin");
+    if (result.status === "partial") throw new AppError(502, "SCAN_PARTIAL", `扫描不完整，已匹配 ${result.matched} 笔，其余区间将自动补扫`);
     return c.json(result);
   });
 

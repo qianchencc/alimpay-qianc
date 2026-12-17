@@ -9,6 +9,7 @@ import { createEasyPayRoutes } from "./easypay";
 import { getRuntimeEnv } from "./env";
 import { AppError } from "./errors";
 import { isGatewayReady } from "./config";
+import { paymentLedger, type Ledger } from "./ledger";
 import { NotificationWorker } from "./notifications";
 import { buildSignedReturnUrl } from "./notifications";
 import { getCheckoutData, getOrderByCheckoutToken } from "./orders";
@@ -31,12 +32,13 @@ export interface AppServices {
   database: AppDatabase;
   scanner: PaymentScanner;
   notifications: NotificationWorker;
+  ledger?: Ledger;
 }
 
 export function createApp(services?: Partial<AppServices>) {
   const database = services?.database ?? getDatabase();
   const scanner = services?.scanner ?? new PaymentScanner(database);
-  const notifications = services?.notifications ?? new NotificationWorker(database);
+  const notifications = services?.notifications ?? new NotificationWorker(database, fetch, services?.ledger);
   const app = new Hono();
 
   app.use("*", secureHeaders({
@@ -81,7 +83,7 @@ export function createApp(services?: Partial<AppServices>) {
   });
 
   app.route("/admin-api", createAdminRoutes(database, scanner));
-  app.route("/", createEasyPayRoutes(database, scanner));
+  app.route("/", createEasyPayRoutes(database, scanner, services?.ledger));
 
   app.get("/public-api/checkout/:token", async (c) => {
     c.header("cache-control", "no-store");
@@ -146,7 +148,9 @@ export function createApp(services?: Partial<AppServices>) {
 }
 
 if (import.meta.main) {
-  const { app, services } = createApp();
+  const ledgerUrl = process.env.PAYMENT_LEDGER_URL;
+  if (!ledgerUrl && getRuntimeEnv().nodeEnv === "production") throw new Error("PAYMENT_LEDGER_URL is required");
+  const { app, services } = createApp({ ledger: ledgerUrl ? paymentLedger(ledgerUrl) : undefined });
   services.scanner.start();
   services.notifications.start();
   const runtime = getRuntimeEnv();

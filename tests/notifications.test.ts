@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, mock } from "bun:test";
 import type { AppDatabase } from "../src/server/db";
 import { getSecret } from "../src/server/config";
-import { NotificationWorker } from "../src/server/notifications";
+import { NotificationWorker, notificationHistory } from "../src/server/notifications";
 import { createOrder } from "../src/server/orders";
 import { rsaVerify, verifyMd5 } from "../src/server/security";
 import { configuredDatabase, orderInput } from "./helpers";
@@ -25,11 +25,15 @@ describe("notification delivery", () => {
   it("sends a valid V1 callback immediately and accepts trimmed success", async () => {
     const configured = configuredDatabase();
     database = configured.database;
-    const { jobId } = paidOrderAndJob(database);
+    const { order, jobId } = paidOrderAndJob(database);
+    database.query("UPDATE orders SET alipay_order_no = 'upstream', buyer = 'payer', notify_url = notify_url || '?buyer=unexpected' WHERE id = ?").run(order.id);
     const fetcher = mock(async (input: string | URL | Request) => {
       const url = new URL(String(input));
       expect(verifyMd5(Object.fromEntries(url.searchParams), getSecret(database!, "v1_key"))).toBe(true);
       expect(url.searchParams.get("trade_status")).toBe("TRADE_SUCCESS");
+      expect([...url.searchParams.keys()].sort()).toEqual([
+        "money", "name", "out_trade_no", "param", "pid", "sign", "sign_type", "trade_no", "trade_status", "type",
+      ]);
       return new Response(" success\n", { status: 200 });
     }) as unknown as typeof fetch;
     await new NotificationWorker(database, fetcher).tick();
@@ -50,6 +54,40 @@ describe("notification delivery", () => {
     }) as unknown as typeof fetch;
     await new NotificationWorker(database, fetcher).tick();
     expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not retry once the wallet is credited even if acknowledgement was lost", async () => {
+    ({ database } = configuredDatabase());
+    const { order, jobId } = paidOrderAndJob(database);
+    let credited = false;
+    const send = mock(async () => {
+      credited = true;
+      return new Response("unconfirmed", { status: 502 });
+    });
+    const worker = new NotificationWorker(database, send as unknown as typeof fetch, async () => credited ? "credited" : "pending");
+    await worker.tick();
+    database.query("UPDATE notification_jobs SET next_attempt_at = ? WHERE id = ?").run(new Date(0).toISOString(), jobId);
+    await worker.tick();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(notificationHistory(database, order.id)[0]).toMatchObject({ status: "skipped", attempts: 1, last_error: "ledger:credited" });
+  });
+
+  it("holds uncertain receipts without sending a notification", async () => {
+    ({ database } = configuredDatabase());
+    const { order } = paidOrderAndJob(database);
+    const send = mock(async () => new Response("verify failed", { status: 400 }));
+    const worker = new NotificationWorker(database, send as unknown as typeof fetch, async () => "hold");
+    await worker.tick();
+    expect(send).not.toHaveBeenCalled();
+    expect(notificationHistory(database, order.id)[0]).toMatchObject({ status: "failed", attempts: 0 });
+  });
+
+  it("does not retry a rejected notification with the same invalid fields", async () => {
+    ({ database } = configuredDatabase());
+    const { order } = paidOrderAndJob(database);
+    const send = mock(async () => new Response("verify failed", { status: 400 }));
+    await new NotificationWorker(database, send as unknown as typeof fetch).tick();
+    expect(notificationHistory(database, order.id)[0]).toMatchObject({ status: "failed", attempts: 1 });
   });
 
   it("retries exactly ten total attempts then fails", async () => {
